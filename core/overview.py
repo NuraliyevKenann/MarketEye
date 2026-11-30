@@ -30,6 +30,15 @@ def get_overview(symbol):
         'high_52w': info.get('fiftyTwoWeekHigh'),
         'target_price': info.get('targetMeanPrice'),
         'recommendation': info.get('recommendationKey'),
+        'analysts': info.get('numberOfAnalystOpinions'),
     }
+
+    # Оценка из 10. Yahoo даёт рейтинг от 1 (активно покупать) до 5 (продавать):
+    # 1 -> 10 баллов, 5 -> 0 баллов
+    mean = info.get('recommendationMean')
+    if mean is None:
+        overview['score'] = None
+    else:
+        overview['score'] = round((5 - mean) / 4 * 10, 1)
 
     return overview

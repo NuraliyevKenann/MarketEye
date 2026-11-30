@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from html import escape
+import re
+from html import escape, unescape
 
 import aiohttp
 from aiogram import F, Router
@@ -19,6 +20,7 @@ from aiogram.types import (
 
 from bot.texts import COMING_SOON, HELP_TEXT, START_TEXT
 from core.chart import make_chart
+from core.analyst import get_analyst
 from core.overview import get_overview
 from core.market import PERIODS, TickerNotFound, get_company, get_price_change
 
@@ -140,8 +142,126 @@ async def ticker_entered(message: Message, state: FSMContext):
     ticker = message.text.split()[0].upper()
     if data.get("cmd") == "overview":
         await send_overview(message, ticker)
+    elif data.get("cmd") == "analyst":
+        await send_analyst(message, ticker)
     else:
         await send_price_card(message, ticker)
+
+
+# ---------- /analyst ----------
+
+@router.message(Command("analyst"))
+async def analyst_cmd(message: Message, command: CommandObject, state: FSMContext):
+    if command.args:
+        await send_analyst(message, command.args.split()[0].upper())
+        return
+    await ask_ticker(message, state, cmd="analyst")
+
+
+ACTION_ICONS = {"up": "🟢", "down": "🔴"}
+
+
+def positive_bar(pct, width=10):
+    """22.7 -> [██░░░░░░░░]"""
+    filled = round(pct / 100 * width)
+    return "[" + "█" * filled + "░" * (width - filled) + "]"
+
+
+def visible_length(html_text):
+    """Сколько символов увидит Telegram: без HTML-тегов (лимит подписи считается так)."""
+    return len(unescape(re.sub(r"<[^>]+>", "", html_text)))
+
+
+def analyst_text(ticker, name, a, max_recent=10):
+    lines = [f"🔬 <b>Аналитики — {escape(name)}</b> ({ticker})", ""]
+
+    # Цены
+    lines.append(f"Цена: <b>${a['target_current']:.2f}</b>")
+    lines.append(f"Средняя цель: <b>${a['target_mean']:.2f}</b> ({a['upside']:+.1f}%)")
+    lines.append(f"Диапазон целей: ${a['target_low']:.2f} — ${a['target_high']:.2f}")
+
+    # Распределение
+    total = a["strongBuy"] + a["buy"] + a["hold"] + a["sell"] + a["strongSell"]
+    lines += [
+        "",
+        f"<b>📊 Распределение</b> ({total} аналитиков)",
+        f"🟢 Strong Buy: {a['strongBuy']} · Buy: {a['buy']}",
+        f"⚪ Hold: {a['hold']}",
+        f"🔴 Sell: {a['sell']} · Strong Sell: {a['strongSell']}",
+        f"<code>{positive_bar(a['positive_pct'])}</code> {a['positive_pct']:.1f}% позитивных",
+    ]
+
+    # Тренд
+    labels = ["Сейчас", "1 мес. назад", "2 мес. назад", "3 мес. назад"]
+    lines += ["", "<b>📈 Тренд</b> (% позитивных)"]
+    for label, pct in zip(labels, a["trend"]):
+        lines.append(f"{label}: {pct:.1f}%")
+
+    # Последние изменения
+    lines += ["", "<b>🔁 Последние изменения</b>"]
+    for item in a["recent"][:max_recent]:
+        icon = ACTION_ICONS.get(item["action"], "⚪")
+        if item["from"] and item["from"] != item["to"]:
+            grade = f"{escape(item['from'])} → <b>{escape(item['to'])}</b>"
+        else:
+            grade = f"<b>{escape(item['to'])}</b>"
+        lines.append(f"{icon} {escape(item['firm'])} — {grade} <i>{item['date']}</i>")
+    lines.append(
+        f"🟢 Повышений: {a['upgrades']} · 🔴 Понижений: {a['downgrades']} · ⚪ Прочих: {a['other']}"
+    )
+
+    # Выводы
+    if a["momentum"] > 0:
+        momentum_text = "мнение <b>улучшается</b>"
+    elif a["momentum"] < 0:
+        momentum_text = "мнение <b>ухудшается</b>"
+    else:
+        momentum_text = "мнение не меняется"
+    agree = "аналитики сильно расходятся" if a["dispersion"] > 50 else "аналитики в целом согласны"
+    lines += [
+        "",
+        "<b>🧭 Импульс</b>",
+        f"{a['momentum']:+.1f} п.п. за 3 месяца — {momentum_text}",
+        "",
+        "<b>🎯 Разброс целей</b>",
+        f"{a['dispersion']:.0f}% от средней цели — {agree}",
+        "",
+        "<i>Мнение аналитиков — это не гарантия. Только для обучения.</i>",
+    ]
+    return "\n".join(lines)
+
+
+async def send_analyst(message: Message, ticker: str):
+    """Данные аналитиков из core/analyst.py → карточка в Telegram."""
+    loading = await message.answer("⏳ Собираю данные…")
+    try:
+        if len(ticker) > 12:
+            raise TickerNotFound(ticker)
+        a = await asyncio.to_thread(get_analyst, ticker)
+        name, logo = await get_company_cached(ticker)
+        text = analyst_text(ticker, name, a)
+    except Exception:
+        # Нет тикера, или по нему нет покрытия аналитиков (ETF, мелкие компании)
+        log.exception("Ошибка /analyst %s", ticker)
+        await loading.edit_text(
+            f"❌ Нет данных аналитиков по <b>{escape(ticker)}</b>.\n"
+            "Проверь тикер. У ETF и совсем маленьких компаний аналитиков может не быть."
+        )
+        return
+
+    if logo:
+        # Подпись к картинке — максимум 1024 символа: если длинно, показываем меньше изменений
+        caption = text
+        for n in range(10, 2, -1):
+            caption = analyst_text(ticker, name, a, max_recent=n)
+            if visible_length(caption) <= 1024:
+                break
+        if visible_length(caption) <= 1024:
+            await message.answer_photo(BufferedInputFile(logo, filename=f"{ticker}.png"), caption=caption)
+            await loading.delete()
+            return
+    # Без логотипа или текст слишком длинный — просто текст
+    await loading.edit_text(text)
 
 
 # ---------- /overview ----------
@@ -230,7 +350,9 @@ def overview_text(ticker, o):
         # 5. Аналитики
         "<b>🎯 Аналитики</b>\n"
         f"Целевая цена: {target}\n"
-        f"Рекомендация: {RECOMMENDATIONS.get(o['recommendation'], NO_DATA)}",
+        f"Рекомендация: {RECOMMENDATIONS.get(o['recommendation'], NO_DATA)}"
+        + (f" · <b>{o['score']}/10</b>" if o["score"] is not None else "")
+        + (f"\nАналитиков: {o['analysts']}" if o["analysts"] else ""),
     ]
     # Разделы отделяем пустой строкой
     return "\n\n".join(sections)
