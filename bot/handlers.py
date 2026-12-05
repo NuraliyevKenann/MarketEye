@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from datetime import datetime
 from html import escape, unescape
 
 import aiohttp
@@ -19,9 +20,12 @@ from aiogram.types import (
 )
 
 from bot.texts import COMING_SOON, HELP_TEXT, START_TEXT
+from bot.images import make_banner
 from core.chart import make_chart
+from core.config import FINNHUB_KEY
 from core.analyst import get_analyst
 from core.overview import get_overview
+from core.sentiment import get_sentiment
 from core.market import PERIODS, TickerNotFound, get_company, get_price_change
 
 router = Router()
@@ -50,16 +54,37 @@ async def help_cmd(message: Message):
 
 # ---------- /price ----------
 
-async def download_logo(domain):
-    """Скачивает иконку сайта компании. Если не вышло — возвращает None."""
-    url = f"https://www.google.com/s2/favicons?domain={domain}&sz=256"
+async def download(session, url, params=None):
+    """Скачивает файл по ссылке. Если не вышло — None."""
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status == 200:
-                    return await resp.read()
+        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            if resp.status == 200:
+                return await resp.read()
     except Exception:
-        log.warning("Не удалось скачать логотип %s", domain)
+        log.warning("Не удалось скачать %s", url)
+    return None
+
+
+async def download_logo(ticker, domain):
+    """Логотип компании: сначала Finnhub (1000×1000, чёткий), иначе иконка сайта."""
+    async with aiohttp.ClientSession() as session:
+        if FINNHUB_KEY:
+            try:
+                async with session.get(
+                    "https://finnhub.io/api/v1/stock/profile2",
+                    params={"symbol": ticker, "token": FINNHUB_KEY},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    profile = await resp.json() if resp.status == 200 else {}
+                logo_url = profile.get("logo")
+                if logo_url:
+                    logo = await download(session, logo_url)
+                    if logo:
+                        return logo
+            except Exception:
+                log.warning("Finnhub: нет логотипа для %s", ticker)
+        if domain:
+            return await download(session, f"https://www.google.com/s2/favicons?domain={domain}&sz=256")
     return None
 
 
@@ -68,9 +93,14 @@ async def get_company_cached(ticker):
     if ticker not in company_cache:
         # yfinance работает медленно и «замораживает» бота — запускаем в отдельном потоке
         name, domain = await asyncio.to_thread(get_company, ticker)
-        logo = await download_logo(domain) if domain else None
+        logo = await download_logo(ticker, domain)
         company_cache[ticker] = (name, logo)
     return company_cache[ticker]
+
+
+def banner_file(logo, ticker):
+    """Логотип -> широкий баннер для отправки в Telegram."""
+    return BufferedInputFile(make_banner(logo), filename=f"{ticker}.png")
 
 
 def price_text(name, ticker, period, price, change, change_pct):
@@ -144,8 +174,94 @@ async def ticker_entered(message: Message, state: FSMContext):
         await send_overview(message, ticker)
     elif data.get("cmd") == "analyst":
         await send_analyst(message, ticker)
+    elif data.get("cmd") == "sentiment":
+        await send_sentiment(message, ticker)
     else:
         await send_price_card(message, ticker)
+
+
+# ---------- /sentiment ----------
+
+@router.message(Command("sentiment"))
+async def sentiment_cmd(message: Message, command: CommandObject, state: FSMContext):
+    if command.args:
+        await send_sentiment(message, command.args.split()[0].upper())
+        return
+    await ask_ticker(message, state, cmd="sentiment")
+
+
+def mood_icon(score):
+    """Пороги VADER: >= 0.05 позитив, <= -0.05 негатив."""
+    if score >= 0.05:
+        return "🟢"
+    if score <= -0.05:
+        return "🔴"
+    return "⚪"
+
+
+def sentiment_text(ticker, name, s, max_articles=10):
+    avg = s["average"]
+    if avg >= 0.05:
+        verdict = "Позитивное"
+    elif avg <= -0.05:
+        verdict = "Негативное"
+    else:
+        verdict = "Нейтральное"
+    # Шкала -1..+1 -> 10 делений
+    filled = round((avg + 1) / 2 * 10)
+    bar = "[" + "█" * filled + "░" * (10 - filled) + "]"
+
+    lines = [
+        f"📰 <b>Настроение новостей — {escape(name)}</b> ({ticker})",
+        "",
+        f"Общее: {mood_icon(avg)} <b>{verdict}</b> ({avg:+.2f})",
+        f"<code>Негатив{bar}Позитив</code>",
+        f"🟢 Позитивных: {s['positive']} · ⚪ Нейтральных: {s['neutral']} · 🔴 Негативных: {s['negative']}",
+        "",
+        "<b>Статьи</b>",
+    ]
+    for item in s["mood"][:max_articles]:
+        try:
+            date = datetime.fromisoformat(item["pubDate"]).strftime("%d.%m")
+        except (TypeError, ValueError):
+            date = ""
+        title = escape(item["title"])
+        if item.get("url"):
+            title = f'<a href="{escape(item["url"])}">{title}</a>'
+        lines.append(f"{mood_icon(item['score'])} {item['score']:+.2f} {title}")
+        lines.append(f"<i>{escape(item.get('provider') or '')} · {date}</i>")
+    lines += [
+        "",
+        "<i>Оценка VADER по словам в заголовке и описании. Не учитывает контекст — только для обучения.</i>",
+    ]
+    return "\n".join(lines)
+
+
+async def send_sentiment(message: Message, ticker: str):
+    """Новости и их настроение из core/sentiment.py → карточка в Telegram."""
+    loading = await message.answer("⏳ Собираю данные…")
+    try:
+        if len(ticker) > 12:
+            raise TickerNotFound(ticker)
+        s = await asyncio.to_thread(get_sentiment, ticker)
+        name, logo = await get_company_cached(ticker)
+        text = sentiment_text(ticker, name, s)
+    except Exception:
+        log.exception("Ошибка /sentiment %s", ticker)
+        await loading.edit_text(
+            f"❌ Нет новостей по <b>{escape(ticker)}</b>. Проверь тикер, например /sentiment AAPL"
+        )
+        return
+
+    if logo:
+        # Подпись к картинке до 1024 символов — если длинно, показываем меньше статей
+        for n in range(10, 3, -1):
+            caption = sentiment_text(ticker, name, s, max_articles=n)
+            if visible_length(caption) <= 1024:
+                await message.answer_photo(banner_file(logo, ticker), caption=caption)
+                await loading.delete()
+                return
+    await loading.edit_text(text, disable_web_page_preview=True)
 
 
 # ---------- /analyst ----------
@@ -257,7 +373,7 @@ async def send_analyst(message: Message, ticker: str):
             if visible_length(caption) <= 1024:
                 break
         if visible_length(caption) <= 1024:
-            await message.answer_photo(BufferedInputFile(logo, filename=f"{ticker}.png"), caption=caption)
+            await message.answer_photo(banner_file(logo, ticker), caption=caption)
             await loading.delete()
             return
     # Без логотипа или текст слишком длинный — просто текст
@@ -378,7 +494,7 @@ async def send_overview(message: Message, ticker: str):
 
     text = overview_text(ticker, o)
     if logo:
-        await message.answer_photo(BufferedInputFile(logo, filename=f"{ticker}.png"), caption=text)
+        await message.answer_photo(banner_file(logo, ticker), caption=text)
         await loading.delete()
     else:
         await loading.edit_text(text)
@@ -407,7 +523,7 @@ async def send_price_card(message: Message, ticker: str):
     keyboard = period_keyboard(ticker, period)
 
     # Картинка карточки: график, а если он не построился — логотип
-    picture = await get_chart(ticker, period, logo) or logo
+    picture = await get_chart(ticker, period, logo) or (make_banner(logo) if logo else None)
     if picture:
         await message.answer_photo(
             BufferedInputFile(picture, filename=f"{ticker}.png"),
@@ -466,7 +582,7 @@ async def price_period(callback: CallbackQuery):
 # ---------- Заглушки ----------
 
 # Команды пока отвечают «в разработке».
-@router.message(Command("sentiment", "thesis", "watchlist"))
+@router.message(Command("thesis", "watchlist"))
 async def coming_soon(message: Message, command: CommandObject):
     await message.answer(COMING_SOON.format(cmd=command.command))
 
