@@ -3,6 +3,7 @@ import logging
 import re
 from datetime import datetime
 from html import escape, unescape
+from pathlib import Path
 
 import aiohttp
 from aiogram import F, Router
@@ -23,6 +24,7 @@ from bot.texts import COMING_SOON, HELP_TEXT, START_TEXT
 from bot.images import make_banner
 from core.chart import make_chart
 from core.config import FINNHUB_KEY
+from core.finnhub import resolve_ticker
 from core.analyst import get_analyst
 from core.overview import get_overview
 from core.sentiment import get_sentiment
@@ -57,7 +59,7 @@ async def help_cmd(message: Message):
 async def download(session, url, params=None):
     """Скачивает файл по ссылке. Если не вышло — None."""
     try:
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
             if resp.status == 200:
                 return await resp.read()
     except Exception:
@@ -65,8 +67,23 @@ async def download(session, url, params=None):
     return None
 
 
+LOGO_DIR = Path(__file__).resolve().parent.parent / "cache" / "logos"
+
+
 async def download_logo(ticker, domain):
-    """Логотип компании: сначала Finnhub (1000×1000, чёткий), иначе иконка сайта."""
+    """Логотип компании: с диска, если уже скачан; иначе скачиваем и сохраняем."""
+    path = LOGO_DIR / f"{ticker}.png"
+    if path.exists():
+        return path.read_bytes()
+    logo = await fetch_logo(ticker, domain)
+    if logo:
+        LOGO_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(logo)
+    return logo
+
+
+async def fetch_logo(ticker, domain):
+    """Логотип из интернета: сначала Finnhub (1000×1000, чёткий), иначе иконка сайта."""
     async with aiohttp.ClientSession() as session:
         if FINNHUB_KEY:
             try:
@@ -88,14 +105,34 @@ async def download_logo(ticker, domain):
     return None
 
 
-async def get_company_cached(ticker):
-    """Название + логотип компании (из кэша или из интернета)."""
-    if ticker not in company_cache:
-        # yfinance работает медленно и «замораживает» бота — запускаем в отдельном потоке
-        name, domain = await asyncio.to_thread(get_company, ticker)
-        logo = await download_logo(ticker, domain)
-        company_cache[ticker] = (name, logo)
-    return company_cache[ticker]
+async def get_company_cached(ticker, name=None):
+    """Название + логотип компании (из кэша или из интернета).
+
+    Никогда не роняет команду: если Yahoo или Finnhub не ответили,
+    вернёт хотя бы тикер вместо названия и None вместо логотипа.
+    name — если название уже известно (например, из /overview), Yahoo второй раз не спрашиваем.
+    """
+    if ticker in company_cache:
+        return company_cache[ticker]
+
+    domain = None
+    if name is None:
+        try:
+            # yfinance работает медленно и «замораживает» бота — запускаем в отдельном потоке
+            name, domain = await asyncio.to_thread(get_company, ticker)
+        except Exception:
+            log.warning("Yahoo не ответил для %s — карточка будет без названия компании", ticker)
+            return ticker, await download_logo(ticker, None)
+
+    logo = await download_logo(ticker, domain)
+    company_cache[ticker] = (name, logo)
+    return name, logo
+
+
+async def resolve(text):
+    """Что ввёл пользователь -> тикер. 'msft' -> MSFT, 'microsoft' -> MSFT (поиск Finnhub)."""
+    text = (text or "").strip()[:50]
+    return await asyncio.to_thread(resolve_ticker, text)
 
 
 def banner_file(logo, ticker):
@@ -131,7 +168,7 @@ def period_keyboard(ticker, selected):
 async def price_cmd(message: Message, command: CommandObject, state: FSMContext):
     # /price TSLA — тикер уже есть, сразу показываем цену
     if command.args:
-        await send_price_card(message, command.args.split()[0].upper())
+        await send_price_card(message, await resolve(command.args))
         return
 
     # /price без тикера — спрашиваем и ждём ответа
@@ -141,7 +178,7 @@ async def price_cmd(message: Message, command: CommandObject, state: FSMContext)
 @router.message(Command("overview"))
 async def overview_cmd(message: Message, command: CommandObject, state: FSMContext):
     if command.args:
-        await send_overview(message, command.args.split()[0].upper())
+        await send_overview(message, await resolve(command.args))
         return
     await ask_ticker(message, state, cmd="overview")
 
@@ -169,7 +206,7 @@ async def ticker_entered(message: Message, state: FSMContext):
     except Exception:
         pass  # уже удалено или слишком старое — не страшно
 
-    ticker = message.text.split()[0].upper()
+    ticker = await resolve(message.text)
     if data.get("cmd") == "overview":
         await send_overview(message, ticker)
     elif data.get("cmd") == "analyst":
@@ -185,7 +222,7 @@ async def ticker_entered(message: Message, state: FSMContext):
 @router.message(Command("sentiment"))
 async def sentiment_cmd(message: Message, command: CommandObject, state: FSMContext):
     if command.args:
-        await send_sentiment(message, command.args.split()[0].upper())
+        await send_sentiment(message, await resolve(command.args))
         return
     await ask_ticker(message, state, cmd="sentiment")
 
@@ -269,7 +306,7 @@ async def send_sentiment(message: Message, ticker: str):
 @router.message(Command("analyst"))
 async def analyst_cmd(message: Message, command: CommandObject, state: FSMContext):
     if command.args:
-        await send_analyst(message, command.args.split()[0].upper())
+        await send_analyst(message, await resolve(command.args))
         return
     await ask_ticker(message, state, cmd="analyst")
 
@@ -291,10 +328,14 @@ def visible_length(html_text):
 def analyst_text(ticker, name, a, max_recent=10):
     lines = [f"🔬 <b>Аналитики — {escape(name)}</b> ({ticker})", ""]
 
-    # Цены
-    lines.append(f"Цена: <b>${a['target_current']:.2f}</b>")
-    lines.append(f"Средняя цель: <b>${a['target_mean']:.2f}</b> ({a['upside']:+.1f}%)")
-    lines.append(f"Диапазон целей: ${a['target_low']:.2f} — ${a['target_high']:.2f}")
+    # Цены (целевые — только из Yahoo, могут отсутствовать)
+    if a["target_current"]:
+        lines.append(f"Цена: <b>${a['target_current']:.2f}</b>")
+    if a["target_mean"]:
+        lines.append(f"Средняя цель: <b>${a['target_mean']:.2f}</b> ({a['upside']:+.1f}%)")
+        lines.append(f"Диапазон целей: ${a['target_low']:.2f} — ${a['target_high']:.2f}")
+    else:
+        lines.append(f"Целевые цены: {NO_DATA} <i>(Yahoo не отвечает)</i>")
 
     # Распределение
     total = a["strongBuy"] + a["buy"] + a["hold"] + a["sell"] + a["strongSell"]
@@ -315,6 +356,8 @@ def analyst_text(ticker, name, a, max_recent=10):
 
     # Последние изменения
     lines += ["", "<b>🔁 Последние изменения</b>"]
+    if not a["recent"]:
+        lines.append(f"{NO_DATA} <i>(Yahoo не отвечает)</i>")
     for item in a["recent"][:max_recent]:
         icon = ACTION_ICONS.get(item["action"], "⚪")
         if item["from"] and item["from"] != item["to"]:
@@ -333,17 +376,15 @@ def analyst_text(ticker, name, a, max_recent=10):
         momentum_text = "мнение <b>ухудшается</b>"
     else:
         momentum_text = "мнение не меняется"
-    agree = "аналитики сильно расходятся" if a["dispersion"] > 50 else "аналитики в целом согласны"
     lines += [
         "",
         "<b>🧭 Импульс</b>",
         f"{a['momentum']:+.1f} п.п. за 3 месяца — {momentum_text}",
-        "",
-        "<b>🎯 Разброс целей</b>",
-        f"{a['dispersion']:.0f}% от средней цели — {agree}",
-        "",
-        "<i>Мнение аналитиков — это не гарантия. Только для обучения.</i>",
     ]
+    if a["dispersion"] is not None:
+        agree = "аналитики сильно расходятся" if a["dispersion"] > 50 else "аналитики в целом согласны"
+        lines += ["", "<b>🎯 Разброс целей</b>", f"{a['dispersion']:.0f}% от средней цели — {agree}"]
+    lines += ["", "<i>Мнение аналитиков — это не гарантия. Только для обучения.</i>"]
     return "\n".join(lines)
 
 
@@ -483,7 +524,8 @@ async def send_overview(message: Message, ticker: str):
         o = await asyncio.to_thread(get_overview, ticker)
         if not o.get("name"):  # для несуществующего тикера Yahoo не даёт название
             raise TickerNotFound(ticker)
-        _name, logo = await get_company_cached(ticker)
+        # Название уже есть в данных overview — второй раз Yahoo не спрашиваем
+        _name, logo = await get_company_cached(ticker, name=o["name"])
     except TickerNotFound:
         await loading.edit_text(f"❌ Не нашёл тикер <b>{escape(ticker)}</b>. Пример: /overview AAPL")
         return
@@ -548,14 +590,18 @@ async def get_chart(ticker, period, logo=None):
 async def price_period(callback: CallbackQuery):
     """Нажатие на кнопку периода: меняем и цифры, и график."""
     _, ticker, period = callback.data.split(":")
-    await callback.answer("⏳ Собираю данные…")  # всплывающая подсказка сверху
 
     try:
         name, logo = await get_company_cached(ticker)
         price, change, change_pct = await asyncio.to_thread(get_price_change, ticker, period)
     except Exception:
         log.exception("Ошибка кнопки периода %s %s", ticker, period)
+        # Окошко по центру экрана — пользователь поймёт, почему ничего не изменилось
+        await callback.answer(
+            "⚠️ Yahoo Finance сейчас не отдаёт историю цен. Попробуй через минуту.", show_alert=True
+        )
         return
+    await callback.answer()
 
     text = price_text(name, ticker, period, price, change, change_pct)
     keyboard = period_keyboard(ticker, period)
