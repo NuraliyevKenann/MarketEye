@@ -9,7 +9,7 @@
 
 # 👇 Шаг 1: импорты пишите здесь
 import io
-import yfinance as yf 
+from core.yahoo import yahoo_history
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt 
@@ -24,11 +24,11 @@ labels = {
 
 
 def make_chart(symbol, period, logo=None):
-    ticker=yf.Ticker(symbol)
+    # Данные — напрямую из Yahoo (core/yahoo.py), без yfinance: так быстрее и надёжнее
     if period == '1d':
-        history = ticker.history(period=period, interval='5m')
+        history = yahoo_history(symbol, period=period, interval='5m')
     else:
-        history = ticker.history(period=period)
+        history = yahoo_history(symbol, period=period)
     close = history['Close']
 
     # Цвет линии: выросла за период — зелёная, упала — красная

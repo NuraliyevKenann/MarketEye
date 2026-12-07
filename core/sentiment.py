@@ -6,16 +6,17 @@
 #
 # Новости — из yfinance, оценка настроения — VADER.
 
-import yfinance as yf
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+from core.market import latest_news
 
 # Анализатор настроения. Создаём один раз — он загружает словарь слов
 analyzer = SentimentIntensityAnalyzer()
 
 
 def get_sentiment(symbol):
-    ticker = yf.Ticker(symbol)
-    main = ticker.news
+    # Новости в том же виде, что yfinance .news, но из Finnhub (быстро) — Yahoo запасной
+    main = latest_news(symbol)
 
     mood = []
     for article in main:

@@ -1,10 +1,9 @@
-import yfinance as yf
-import numpy as np
+from core.market import price_targets, recommendations_table, upgrades_table
 
 
 def get_analyst(symbol):
-    ticker=yf.Ticker(symbol)
-    analyst_price_targets=ticker.analyst_price_targets
+    # Цели — Yahoo (у Finnhub платно), рейтинги — Finnhub, повышения/понижения — Yahoo
+    analyst_price_targets=price_targets(symbol)
     analyst={
         'target_current' : analyst_price_targets.get('current'),
         'target_high' : analyst_price_targets.get('high'),
@@ -13,7 +12,7 @@ def get_analyst(symbol):
         'target_median' : analyst_price_targets.get('median'),
     }
 
-    recommendations=ticker.get_recommendations()
+    recommendations=recommendations_table(symbol)
 
     analyst['strongBuy']=recommendations['strongBuy'].iloc[0]
     analyst['buy']=recommendations['buy'].iloc[0]
@@ -34,7 +33,7 @@ def get_analyst(symbol):
         trend.append(round(positive / summary * 100, 1))
     analyst['trend'] = trend
     
-    up_down=ticker.upgrades_downgrades.head(10)
+    up_down=upgrades_table(symbol).head(10)
     recent = []
     for i in range(len(up_down)):
         date=up_down.index[i]
@@ -49,10 +48,14 @@ def get_analyst(symbol):
         recent.append(item)
     analyst['recent'] = recent
 
-    upside=((analyst['target_mean'] / analyst['target_current']) - 1 ) * 100
+    # Целевые цены есть только у Yahoo — если он не ответил, считать нечего
+    if analyst['target_mean'] and analyst['target_current']:
+        upside=((analyst['target_mean'] / analyst['target_current']) - 1 ) * 100
+        dispersion = (analyst['target_high'] - analyst['target_low']) / analyst['target_mean'] * 100
+    else:
+        upside = None
+        dispersion = None
     analyst['upside']=upside
-
-    dispersion = (analyst['target_high'] - analyst['target_low']) / analyst['target_mean'] * 100
     analyst['dispersion']=dispersion
 
     momentum= trend[0] - trend[-1]

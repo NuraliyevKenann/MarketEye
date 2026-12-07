@@ -7,12 +7,12 @@
 #
 # Бот возьмёт этот словарь и красиво покажет его в Telegram.
 
-import yfinance as yf
+from core.market import company_info
 
 
 def get_overview(symbol):
-    ticker = yf.Ticker(symbol)
-    info = ticker.info
+    # Данные в том же виде, что yfinance .info, но из Finnhub (быстро) + Yahoo для недостающего
+    info = company_info(symbol)
 
     # Свой словарь: 'наш ключ': значение из info по ключу yfinance
     overview = {
